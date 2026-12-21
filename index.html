@@ -350,6 +350,8 @@ const currentPc = () => { const t = todayStr(); return myPaychecks().filter(p =>
 const myPlanned = (billId, month) => myPaychecks().find(pc => pc.allocations.some(a => a.type === 'bill' && a.billId === billId && a.month === month));
 const payFor = (id, ym) => S.payments.find(p => p.billId === id && p.month === ym);
 // One-time amounts: bill.overrides = {dueKey: amount} changes a single due date only
+// The backend sends `overrides` only once Code.gs has the update; until then the one-time option stays hidden
+const ovReady = () => S.bills.some(b => b.overrides !== undefined);
 const hasOv = (b, key) => !!(b && b.overrides && Object.prototype.hasOwnProperty.call(b.overrides, key));
 const amtFor = (b, key) => hasOv(b, key) ? num(b.overrides[key]) : b.amount;
 // Upcoming unpaid due dates for a bill (overdue ones from the last month included)
@@ -745,7 +747,7 @@ function openDetail(id, key) {
                  <button class="btn ghost" onclick="openPay('${id}','${key}')">✏️ Paid a different amount</button>
                  <button class="btn ghost" style="grid-column:1/-1;padding:10px" onclick="skipMonth('${id}','${key}')">Skip ${per === 'time' ? 'this one' : 'this month'}</button>`}
       </div>
-      ${!p && due_this && b.frequency !== 'once' ? `<button class="btn ghost block" style="margin-top:8px;padding:10px" onclick="openEdit('${id}','${key}')">✏️ Change the amount for just this one</button>` : ''}
+      ${!p && due_this && b.frequency !== 'once' && ovReady() ? `<button class="btn ghost block" style="margin-top:8px;padding:10px" onclick="openEdit('${id}','${key}')">✏️ Change the amount for just this one</button>` : ''}
       ${p && myPlanned(id, key) ? `<div class="small muted" style="margin-top:10px">💵 Taken from your ${fmtDay(myPlanned(id, key).payDate)} paycheck</div>` : ''}
       ${b.url ? `<a class="btn primary block" style="display:block;text-align:center;text-decoration:none;margin-top:8px" href="${esc(b.url)}" target="_blank">Open payment site ↗</a>` : ''}
     </div>
@@ -798,7 +800,7 @@ function openEdit(id, ovKey) {
     autopay: false, trackBalance: S.tab === 'debts', balance: '', originalBalance: '', interestRate: '', minPayment: '', url: '', notes: '', active: true};
   const opt = (v, l, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`;
   EDIT_OV = Object.assign({}, b.overrides || {}); EDIT_BASE = num(b.amount);
-  const ups = id && b.frequency !== 'once' ? upcomingKeys(b, 10) : [];
+  const ups = id && b.frequency !== 'once' && ovReady() ? upcomingKeys(b, 10) : [];
   if (ovKey && !ups.some(o => o.key === ovKey)) ups.unshift({key: ovKey, due: dueFromKey(b, ovKey)});
   const oneTime = !!ovKey && ups.length > 0;
   modal(`
