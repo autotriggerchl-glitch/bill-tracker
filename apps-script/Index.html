@@ -339,6 +339,17 @@ const myPaychecks = () => S.paychecks.filter(p => !p.readOnly);
 const currentPc = () => { const t = todayStr(); return myPaychecks().filter(p => p.payDate <= t && daysBetween(p.payDate, t) < 7).sort((a, b) => b.payDate.localeCompare(a.payDate))[0]; };
 const myPlanned = (billId, month) => myPaychecks().find(pc => pc.allocations.some(a => a.type === 'bill' && a.billId === billId && a.month === month));
 const payFor = (id, ym) => S.payments.find(p => p.billId === id && p.month === ym);
+// One-time amounts: bill.overrides = {dueKey: amount} changes a single due date only
+const hasOv = (b, key) => !!(b && b.overrides && Object.prototype.hasOwnProperty.call(b.overrides, key));
+const amtFor = (b, key) => hasOv(b, key) ? num(b.overrides[key]) : b.amount;
+// Upcoming unpaid due dates for a bill (overdue ones from the last month included)
+function upcomingKeys(b, n) {
+  const t = todayStr(), out = [];
+  for (let k = -1; k <= 13 && out.length < n; k++) occurrences(b, addM(curYM(), k)).forEach(o => {
+    if (out.length < n && !payFor(b.id, o.key) && o.due >= addDays(t, -31)) out.push(o);
+  });
+  return out;
+}
 
 function apply(d) { S.bills = d.bills; S.payments = d.payments; S.paychecks = d.paychecks || []; S.settings = d.settings; S.sheetUrl = d.sheetUrl; S.me = d.me || {}; S.people = d.people || []; render(); }
 function load() {
@@ -360,7 +371,7 @@ function monthItems(ym) {
     occ.forEach(o => {
       const p = payFor(b.id, o.key), diff = daysBetween(t, o.due);
       const status = p ? (p.status === 'skipped' ? 'skipped' : 'paid') : diff < 0 ? 'overdue' : diff <= soon ? 'soon' : 'upcoming';
-      out.push({b, p, key: o.key, due: o.due, diff, status, amt: p && p.status !== 'skipped' ? p.amount : b.amount});
+      out.push({b, p, key: o.key, due: o.due, diff, status, amt: p && p.status !== 'skipped' ? p.amount : amtFor(b, o.key), ov: hasOv(b, o.key)});
     });
   });
   return out.sort((a, b) => a.due.localeCompare(b.due) || a.b.name.localeCompare(b.b.name));
@@ -579,7 +590,7 @@ function billCard(i) {
       <div class="sub">${due}${extra}</div>
       ${b.notes ? `<div class="note-prev">📝 ${esc(b.notes.split('\n')[0])}</div>` : ''}
     </div>
-    <div class="amt">${money(i.amt)}${b.variable && !i.p ? '<small>estimate</small>' : ''}${b.trackBalance ? `<small>Bal ${money(b.balance)}</small>` : ''}</div>
+    <div class="amt">${money(i.amt)}${b.variable && !i.p && !i.ov ? '<small>estimate</small>' : ''}${i.ov && !i.p ? `<small>this time · usually ${money(b.amount)}</small>` : ''}${b.trackBalance ? `<small>Bal ${money(b.balance)}</small>` : ''}</div>
   </div>`;
 }
 
@@ -593,11 +604,12 @@ function togglePaid(id, key) {
     toast(`${b.name} marked unpaid`, 'Undo', () => savePay(prev, true));
     return;
   }
-  if (b.variable || !b.amount) return openPay(id, key);
-  const rec = {billId: id, month: key, amount: b.amount, paidDate: todayStr(), confirmation: '', note: '', status: 'paid'};
+  const amt = amtFor(b, key);
+  if ((b.variable && !hasOv(b, key)) || !amt) return openPay(id, key);
+  const rec = {billId: id, month: key, amount: amt, paidDate: todayStr(), confirmation: '', note: '', status: 'paid'};
   savePay(rec, true);
   if (navigator.vibrate) navigator.vibrate(15);
-  toast(`✅ ${b.name} paid ${money(b.amount)}`, 'Undo', () => mutate('unmarkPaid', [id, rec.month], () => { S.payments = S.payments.filter(x => !(x.billId === id && x.month === rec.month)); }),
+  toast(`✅ ${b.name} paid ${money(amt)}`, 'Undo', () => mutate('unmarkPaid', [id, rec.month], () => { S.payments = S.payments.filter(x => !(x.billId === id && x.month === rec.month)); }),
     'Change amount', () => openPay(id, key));
 }
 function savePay(rec, quiet) {
@@ -614,7 +626,7 @@ function openPay(id, key) {
   modal(`
     <h2>${p ? 'Edit payment' : 'Record payment'}</h2>
     <div class="muted">${esc(b.name)} · ${keyLabel(key)}</div>
-    <label>Amount paid</label><input id="pAmt" type="number" step="0.01" inputmode="decimal" value="${p && p.status !== 'skipped' ? p.amount : (b.amount || '')}" placeholder="0.00">
+    <label>Amount paid</label><input id="pAmt" type="number" step="0.01" inputmode="decimal" value="${p && p.status !== 'skipped' ? p.amount : (amtFor(b, key) || '')}" placeholder="0.00">
     ${b.amount ? `<div class="small muted" style="margin:6px 2px 0">Only changes ${dayMode(b) ? 'this payment' : keyLabel(key)}. Your regular amount stays ${money(b.amount)}.</div>` : ''}
     ${b.minPayment ? `<div class="small muted" style="margin-top:4px">Minimum: ${money(b.minPayment)}${b.trackBalance ? ' · Balance: ' + money(b.balance) : ''}</div>` : ''}
     <label>Date paid</label><input id="pDate" type="date" value="${p ? p.paidDate : todayStr()}">
@@ -669,8 +681,9 @@ function payToPc(rec, pcId, newPc) {
 // One-tap button on the bill: paid from this week's check
 function quickPcBtn(b, key) {
   const cur = currentPc();
-  if (!cur || b.variable || !b.amount) return '';
-  return `<button class="btn green" style="grid-column:1/-1" onclick="closeModal();payToPc({billId:'${b.id}',month:'${key}',amount:${b.amount},paidDate:todayStr(),confirmation:'',note:'',status:'paid'},'${cur.id}')">
+  const amt = amtFor(b, key);
+  if (!cur || (b.variable && !hasOv(b, key)) || !amt) return '';
+  return `<button class="btn green" style="grid-column:1/-1" onclick="closeModal();payToPc({billId:'${b.id}',month:'${key}',amount:${amt},paidDate:todayStr(),confirmation:'',note:'',status:'paid'},'${cur.id}')">
     ✅ Paid from this week's check <span style="opacity:.8;font-weight:600">· ${fmtDate(cur.payDate)}</span></button>`;
 }
 function skipMonth(id, key) { closeModal(); savePay({billId: id, month: key || S.ym, amount: 0, paidDate: todayStr(), confirmation: '', note: 'Skipped', status: 'skipped'}); }
@@ -706,21 +719,23 @@ function openDetail(id, key) {
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
       <div><h2>${esc(b.name)}</h2>
       <div class="muted small">${b.category ? esc(b.category) + ' · ' : ''}${esc(freqLabel(b))}${dayMode(b) ? (b.startDate ? ' · since ' + fmtDate(b.startDate) : '') : ' · due the ' + ordinal(b.dueDay)}${b.active ? '' : ' · <b>Paused</b>'}${shared() ? (isMine(b) ? ' · 👤 Just me' : ' · 🏠 Household') : ''}</div></div>
-      <div class="amt" style="font-size:22px">${money(p && p.status !== 'skipped' ? p.amount : b.amount)}</div>
+      <div class="amt" style="font-size:22px">${money(p && p.status !== 'skipped' ? p.amount : amtFor(b, key))}</div>
     </div>
     <div class="card" style="margin-top:12px;background:var(--bg)">
       <div class="small muted">${keyLabel(key)}</div>
       <div style="font-weight:600;margin-top:2px">${p ? (p.status === 'skipped' ? `⏭️ Skipped this ${per}` : `✅ Paid ${money(p.amount)} on ${fmtDate(p.paidDate)}`) : due_this ? `⏳ Due ${fmtDate(due)}` : 'Not due this month'}</div>
+      ${!p && hasOv(b, key) ? `<div class="small" style="margin-top:4px">✏️ ${money(amtFor(b, key))} just this time · usually ${money(b.amount)} · <a href="#" onclick="event.preventDefault();clearOv('${id}','${key}')">Undo</a></div>` : ''}
       ${p && p.confirmation ? `<div class="small muted">Confirmation: ${esc(p.confirmation)}</div>` : ''}
       ${p && p.note && p.status !== 'skipped' ? `<div class="small muted">Note: ${esc(p.note)}</div>` : ''}
       <div class="actions">
         ${p ? `<button class="btn ghost" onclick="openPay('${id}','${key}')">✏️ Change amount</button><button class="btn ghost" onclick="unpay('${id}','${key}')">Mark unpaid</button>`
-            : b.variable || !b.amount
+            : (b.variable && !hasOv(b, key)) || !amtFor(b, key)
               ? `${quickPcBtn(b, key)}<button class="btn green" onclick="openPay('${id}','${key}')">✅ Mark paid</button><button class="btn ghost" onclick="skipMonth('${id}','${key}')">Skip ${per === 'time' ? 'this one' : 'month'}</button>`
-              : `${quickPcBtn(b, key)}<button class="btn ${currentPc() ? 'ghost' : 'green'}" onclick="closeModal();togglePaid('${id}','${key}')">✅ Paid ${money(b.amount)}</button>
+              : `${quickPcBtn(b, key)}<button class="btn ${currentPc() ? 'ghost' : 'green'}" onclick="closeModal();togglePaid('${id}','${key}')">✅ Paid ${money(amtFor(b, key))}</button>
                  <button class="btn ghost" onclick="openPay('${id}','${key}')">✏️ Paid a different amount</button>
                  <button class="btn ghost" style="grid-column:1/-1;padding:10px" onclick="skipMonth('${id}','${key}')">Skip ${per === 'time' ? 'this one' : 'this month'}</button>`}
       </div>
+      ${!p && due_this && b.frequency !== 'once' ? `<button class="btn ghost block" style="margin-top:8px;padding:10px" onclick="openEdit('${id}','${key}')">✏️ Change the amount for just this one</button>` : ''}
       ${p && myPlanned(id, key) ? `<div class="small muted" style="margin-top:10px">💵 Taken from your ${fmtDay(myPlanned(id, key).payDate)} paycheck</div>` : ''}
       ${b.url ? `<a class="btn primary block" style="display:block;text-align:center;text-decoration:none;margin-top:8px" href="${esc(b.url)}" target="_blank">Open payment site ↗</a>` : ''}
     </div>
@@ -766,18 +781,35 @@ function openBalance(id) {
 function saveBalance(id) { const v = num(val('nb')); closeModal(); mutate('updateBalance', [id, v], () => { bill(id).balance = v; }); toast('Balance updated'); }
 
 /* ============ Add / edit bill ============ */
-function openEdit(id) {
+let EDIT_OV = {}, EDIT_BASE = 0;
+function openEdit(id, ovKey) {
   backTo(id);
   const b = id ? bill(id) : {owner: S.view === 'mine' ? S.me.id : 'shared', name: '', amount: '', dueDay: '', category: '', frequency: 'monthly', startMonth: S.ym, endMonth: '', variable: false,
     autopay: false, trackBalance: S.tab === 'debts', balance: '', originalBalance: '', interestRate: '', minPayment: '', url: '', notes: '', active: true};
   const opt = (v, l, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`;
+  EDIT_OV = Object.assign({}, b.overrides || {}); EDIT_BASE = num(b.amount);
+  const ups = id && b.frequency !== 'once' ? upcomingKeys(b, 10) : [];
+  if (ovKey && !ups.some(o => o.key === ovKey)) ups.unshift({key: ovKey, due: dueFromKey(b, ovKey)});
+  const oneTime = !!ovKey && ups.length > 0;
   modal(`
     <h2>${id ? 'Edit bill' : 'New bill'}</h2>
     <label>Name *</label><input id="fName" value="${esc(b.name)}" placeholder="e.g. Rent, Electric, Visa">
     <div class="grid2">
-      <div><label>Amount</label><input id="fAmt" type="number" step="0.01" inputmode="decimal" value="${b.amount || ''}" placeholder="0.00"></div>
+      <div><label>Amount</label><input id="fAmt" type="number" step="0.01" inputmode="decimal" value="${oneTime ? amtFor(b, ovKey) : (b.amount || '')}" placeholder="0.00"></div>
       <div><label>How often</label><div class="selwrap" style="display:block"><select id="fFreq" class="formsel" onchange="freqUI()">${Object.keys(FREQ).map(k => opt(k, FREQ[k], b.frequency)).join('')}</select></div></div>
     </div>
+    ${ups.length ? `<label>Change the amount for</label>
+    <input type="hidden" id="fOvMode" value="${oneTime ? 'one' : 'all'}">
+    <div class="seg" style="margin:0;box-shadow:none;background:var(--card2)">
+      <button type="button" class="${oneTime ? '' : 'on'}" onclick="pickOvMode(this,'all')">🔁 Every time</button>
+      <button type="button" class="${oneTime ? 'on' : ''}" onclick="pickOvMode(this,'one')">1️⃣ Just one time</button></div>
+    <div id="ovBox" style="display:${oneTime ? 'block' : 'none'}">
+      <label>Which one?</label>
+      <div class="selwrap" style="display:block"><select id="fOvKey" class="formsel" onchange="$('fAmt').value=ovAmt(this.value)">
+        ${ups.map(o => opt(o.key, `${keyLabel(o.key)} · ${money(ovAmt(o.key))}`, ovKey || (ups.find(x => x.due >= todayStr()) || ups[0]).key)).join('')}</select></div>
+      <div class="small muted" style="margin:6px 2px 0">Only that one changes. Every other time stays ${money(EDIT_BASE)}.</div>
+    </div>
+    <div id="ovList"></div>` : ''}
     <div id="customBox" class="grid2" style="display:none">
       <div><label>Every</label><input id="fEvery" type="number" min="1" inputmode="numeric" value="${b.every || 1}" oninput="freqUI()"></div>
       <div><label>&nbsp;</label><div class="selwrap" style="display:block"><select id="fUnit" class="formsel" onchange="freqUI()">
@@ -821,8 +853,31 @@ function openEdit(id) {
     ${id ? `<label class="check"><input type="checkbox" id="fPaused" ${b.active ? '' : 'checked'}> Pause this bill (stops showing up in new months)</label>` : ''}
     <div class="row"><button class="btn ghost" onclick="goBack()">Cancel</button><button class="btn primary" onclick="submitBill('${id || ''}')">${id ? 'Save' : 'Add bill'}</button></div>
     ${id ? `<button class="btn danger block" style="margin-top:10px" onclick="confirmDelete('${id}')">Delete bill & its history</button>` : ''}`);
-  freqUI();
+  freqUI(); ovList();
+  if (oneTime) setTimeout(() => $('fAmt') && $('fAmt').focus(), 250);
   if (!id) setTimeout(() => $('fName') && $('fName').focus(), 250);
+}
+const ovAmt = key => Object.prototype.hasOwnProperty.call(EDIT_OV, key) ? num(EDIT_OV[key]) : EDIT_BASE;
+function pickOvMode(el, v) {
+  el.parentNode.querySelectorAll('button').forEach(x => x.classList.remove('on')); el.classList.add('on');
+  $('fOvMode').value = v; $('ovBox').style.display = v === 'one' ? 'block' : 'none';
+  $('fAmt').value = v === 'one' ? ovAmt(val('fOvKey')) : (EDIT_BASE || '');
+}
+// Upcoming one-time changes, each removable
+function ovList() {
+  const box = $('ovList'); if (!box) return;
+  const t = addDays(todayStr(), -31), keys = Object.keys(EDIT_OV).filter(k => k.length > 7 ? k >= t : k >= t.slice(0, 7)).sort();
+  box.innerHTML = keys.length ? `<div class="small muted" style="margin:10px 2px 0">One-time changes:</div>` + keys.map(k =>
+    `<div class="small" style="display:flex;justify-content:space-between;align-items:center;margin:4px 2px 0">
+      <span>${keyLabel(k)} · <b>${money(num(EDIT_OV[k]))}</b></span>
+      <a href="#" onclick="event.preventDefault();delete EDIT_OV['${k}'];ovList()">Remove</a></div>`).join('') : '';
+}
+// Undo a one-time amount from the bill screen
+function clearOv(id, key) {
+  const b = bill(id), ov = Object.assign({}, b.overrides || {}); delete ov[key];
+  closeModal();
+  mutate('saveBill', [Object.assign({}, b, {overrides: ov, owner: isMine(b) ? 'me' : 'shared'})], () => { b.overrides = ov; });
+  toast(`Back to ${money(b.amount)}`);
 }
 
 function pickOwner(el, v) { el.parentNode.querySelectorAll('button').forEach(x => x.classList.remove('on')); el.classList.add('on'); $('fOwner').value = v; }
@@ -865,11 +920,22 @@ function submitBill(id) {
   }
   if (b.endMonth && mi(b.endMonth) < mi(b.startMonth)) return toast('End month is before the start month');
   if (b.trackBalance && !b.originalBalance) b.originalBalance = b.balance;
+  let oneMsg = '';
+  if (id) {
+    b.overrides = Object.assign({}, EDIT_OV);
+    if (val('fOvMode') === 'one') {
+      const k = val('fOvKey');
+      b.amount = EDIT_BASE;
+      const v = num(val('fAmt'));
+      if (v === EDIT_BASE) delete b.overrides[k]; else b.overrides[k] = v;
+      oneMsg = v === EDIT_BASE ? `${keyLabel(k)} back to ${money(v)}` : `✏️ ${money(v)} for ${keyLabel(k)} only`;
+    }
+  }
   closeModal();
   if (b.category && !savedCats().some(c => c.toLowerCase() === b.category.toLowerCase())) S.settings.categories = JSON.stringify(savedCats().concat(b.category));
   const local = Object.assign({}, b, {owner: b.owner === 'me' ? S.me.id : 'shared'});
   mutate('saveBill', [b], () => { if (id) Object.assign(bill(id), local); else S.bills.push(Object.assign(local, {id: 'tmp' + Date.now()})); });
-  toast(id ? 'Saved' : b.frequency === 'once' ? '🧾 One-time bill added' : '🧾 Bill added — repeats ' + freqLabel(b).toLowerCase());
+  toast(oneMsg || (id ? 'Saved' : b.frequency === 'once' ? '🧾 One-time bill added' : '🧾 Bill added — repeats ' + freqLabel(b).toLowerCase()));
 }
 
 function confirmDelete(id) {
@@ -943,7 +1009,7 @@ function addToPc(pairs) {
   const pc = JSON.parse(JSON.stringify(cur));
   pairs.forEach(([billId, key]) => {
     if (pc.allocations.some(a => a.type === 'bill' && a.billId === billId && a.month === key)) return;
-    pc.allocations.push({type: 'bill', billId, month: key, amount: bill(billId).amount});
+    pc.allocations.push({type: 'bill', billId, month: key, amount: amtFor(bill(billId), key)});
   });
   mutate('savePaycheck', [pc], () => { S.paychecks = S.paychecks.map(p => p.id === pc.id ? pc : p); });
   toast(`💵 Added to this week's check · ${money(pcTotals(pc).left)} left`);
@@ -1025,7 +1091,7 @@ function openPaycheck(id) {
   PC = ex ? JSON.parse(JSON.stringify(ex)) : {id: '', payDate: todayStr(), amount: last ? last.amount : '', note: '', allocations: []};
   PCall = false;
   if (!ex) {
-    PC.allocations = pcCandidates().filter(c => c.suggest).map(c => ({type: 'bill', billId: c.b.id, month: c.m, amount: c.b.amount}));
+    PC.allocations = pcCandidates().filter(c => c.suggest).map(c => ({type: 'bill', billId: c.b.id, month: c.m, amount: amtFor(c.b, c.m)}));
     // carry over recurring "other" items (groceries, gas…) from last paycheck
     if (last) last.allocations.filter(a => a.type === 'custom').forEach(a => PC.allocations.push({type: 'custom', label: a.label, amount: a.amount}));
     const prev = prevPc(), left = prev ? prevLeftFor(prev) : 0;
@@ -1056,7 +1122,7 @@ function drawPc() {
     <div class="small muted">Suggested: anything due ${fmtDate(PC.payDate)} – ${fmtDate(addDays(nextPay, -1))} (before next payday) plus overdue bills.</div>
     ${shown.map(c => `<div class="pcrow"><input type="checkbox" data-k="${c.key}" ${sel[c.key] ? 'checked' : ''} onchange="syncPc()">
       <div class="info lbl">${esc(c.b.name)}<br><small>Due ${fmtDay(c.due)}${c.label ? ' · ' + c.label : ''}</small></div>
-      <input class="amtin" type="number" step="0.01" inputmode="decimal" data-ka="${c.key}" value="${sel[c.key] ? sel[c.key].amount : c.b.amount}" oninput="syncPc()"></div>`).join('')
+      <input class="amtin" type="number" step="0.01" inputmode="decimal" data-ka="${c.key}" value="${sel[c.key] ? sel[c.key].amount : amtFor(c.b, c.m)}" oninput="syncPc()"></div>`).join('')
       || '<div class="small muted" style="padding:10px 0">No bills due this week. 🎉</div>'}
     ${!PCall && hiddenCount ? `<button class="btn ghost block" style="margin-top:8px" onclick="syncPc();PCall=true;drawPc()">Show ${hiddenCount} more upcoming bill${hiddenCount > 1 ? 's' : ''}</button>` : ''}
     <h3>Other spending</h3>

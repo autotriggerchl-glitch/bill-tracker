@@ -22,7 +22,7 @@ const PAYCHECKS = 'Paychecks';
 
 const BILL_COLS = ['id', 'name', 'amount', 'dueDay', 'category', 'frequency', 'startMonth', 'endMonth',
   'variable', 'autopay', 'trackBalance', 'balance', 'originalBalance', 'minPayment', 'interestRate',
-  'url', 'notes', 'active', 'owner', 'startDate', 'every', 'unit', 'createdAt'];
+  'url', 'notes', 'active', 'owner', 'startDate', 'every', 'unit', 'overrides', 'createdAt'];
 const PAY_COLS = ['id', 'billId', 'month', 'amount', 'paidDate', 'confirmation', 'note', 'status', 'paidBy', 'createdAt'];
 const SET_COLS = ['key', 'value'];
 const PC_COLS = ['id', 'payDate', 'amount', 'note', 'allocations', 'owner', 'carryOver', 'carryFrom', 'createdAt'];
@@ -160,11 +160,26 @@ function saveBill_(user, b) {
       if (b.active === undefined) b.active = true;
     }
     b.owner = owner;
+    if (b.overrides && typeof b.overrides === 'object') b.overrides = JSON.stringify(cleanOverrides_(b.overrides));
     writeRow_(sh, rowNum, b);
     addCategory_(b.category);
     return getData_(user);
   });
 }
+
+/** One-time amounts: {dueKey: amount} — changes a single due date without touching the regular amount. */
+function cleanOverrides_(o) {
+  const out = {};
+  Object.keys(o || {}).forEach(k => {
+    if (/^\d{4}-\d{2}(-\d{2})?$/.test(k) && o[k] !== '' && o[k] !== null && !isNaN(parseFloat(o[k]))) out[k] = round_(num_(o[k]));
+  });
+  return out;
+}
+function parseOverrides_(v) {
+  if (v && typeof v === 'object') return cleanOverrides_(v);
+  try { return cleanOverrides_(JSON.parse(v || '{}')); } catch (e) { return {}; }
+}
+function amtFor_(b, key) { return Object.prototype.hasOwnProperty.call(b.overrides || {}, key) ? b.overrides[key] : b.amount; }
 
 function deleteBill_(user, id) {
   return withLock_(() => {
@@ -366,7 +381,7 @@ function sendRemindersFor_(user, force) {
       const due = o.due;
       const diff = daysBetween_(todayStr, due);
       if (skipAuto && b.autopay && diff >= 0) return;
-      if (diff <= days) items.push({ b: b, due: due, diff: diff });
+      if (diff <= days) items.push({ b: b, due: due, diff: diff, amt: amtFor_(b, o.key) });
     }));
   });
 
@@ -388,7 +403,7 @@ function reminderEmail_(user, items, cur, days, url) {
   const money = n => cur + Number(n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   const font = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;";
   const overdue = items.filter(i => i.diff < 0);
-  const total = items.reduce((t, i) => t + i.b.amount, 0);
+  const total = items.reduce((t, i) => t + i.amt, 0);
 
   let subject, headline;
   if (!items.length) { subject = '🧾 Bill Tracker test reminder'; headline = 'All clear 🎉'; }
@@ -419,7 +434,7 @@ function reminderEmail_(user, items, cur, days, url) {
           '<div>' + (i.b.owner !== 'shared' ? tag('Yours') : '') + (i.b.autopay ? tag('Autopay') : '') + (i.b.variable ? tag('Estimate') : '') + '</div>' +
         '</td>' +
         '<td style="' + font + 'vertical-align:top;text-align:right;white-space:nowrap;">' +
-          '<div style="font-size:17px;font-weight:800;color:#0f172a;">' + money(i.b.amount) + '</div>' +
+          '<div style="font-size:17px;font-weight:800;color:#0f172a;">' + money(i.amt) + '</div>' +
           '<div style="margin-top:6px;">' + pill(i) + '</div>' +
         '</td>' +
       '</tr></table>' +
@@ -774,7 +789,7 @@ function billOut_(o) {
     balance: num_(o.balance), originalBalance: num_(o.originalBalance), minPayment: num_(o.minPayment),
     interestRate: num_(o.interestRate), url: o.url || '', notes: o.notes || '',
     active: o.active === '' ? true : bool_(o.active), owner: o.owner || 'shared',
-    startDate: o.startDate || '', every: parseInt(o.every, 10) || 1, unit: o.unit || 'weeks', createdAt: o.createdAt || ''
+    startDate: o.startDate || '', every: parseInt(o.every, 10) || 1, unit: o.unit || 'weeks', overrides: parseOverrides_(o.overrides), createdAt: o.createdAt || ''
   };
 }
 
