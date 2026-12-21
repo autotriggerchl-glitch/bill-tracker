@@ -1,0 +1,69 @@
+# Pushes apps-script/Code.gs and apps-script/Index.html to the live Apps Script project
+# and updates the existing web app deployment (same URL), whenever they change on main.
+# One-time setup: see "Auto-deploy" in README.md.
+name: Deploy Apps Script
+
+on:
+  push:
+    branches: [main]
+    paths: ['apps-script/**']
+  workflow_dispatch:
+
+concurrency: apps-script-deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Check setup
+        id: chk
+        env:
+          CLASPRC: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+        run: |
+          if [ -z "$CLASPRC" ] || [ -z "$SCRIPT_ID" ]; then
+            echo "::warning::Auto-deploy isn't set up yet (add the CLASPRC_JSON and SCRIPT_ID secrets). Skipping."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the code
+        if: steps.chk.outputs.ready == 'true'
+        run: |
+          cp apps-script/Code.gs /tmp/check.js && node --check /tmp/check.js
+          python3 -c "import re;s=open('apps-script/Index.html').read();open('/tmp/i.js','w').write(max(re.findall(r'<script>(.*?)</script>',s,re.S),key=len))"
+          node --check /tmp/i.js
+
+      - name: Push to Apps Script and update the web app
+        if: steps.chk.outputs.ready == 'true'
+        env:
+          CLASPRC: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$CLASPRC" > ~/.clasprc.json
+          DEPLOYMENT_ID=$(grep -o 'script.google.com/macros/s/[A-Za-z0-9_-]*' index.html | head -1 | cut -d/ -f4)
+          [ -n "$DEPLOYMENT_ID" ] || { echo "::error::Couldn't find the web app link in index.html"; exit 1; }
+          CLASP="npx -y @google/clasp@2.4.2"
+
+          # Start from the live project so its settings file (appsscript.json) and any other files are kept
+          mkdir /tmp/gas && cd /tmp/gas
+          printf '{"scriptId":"%s","fileExtension":"gs"}' "$SCRIPT_ID" > .clasp.json
+          $CLASP pull
+          ls -la
+          for f in Code.gs Index.html appsscript.json; do
+            [ -f "$f" ] || { echo "::error::The live project has no $f — expected files Code and Index. Not deploying."; exit 1; }
+          done
+
+          cp "$GITHUB_WORKSPACE/apps-script/Code.gs" Code.gs
+          cp "$GITHUB_WORKSPACE/apps-script/Index.html" Index.html
+          $CLASP push -f
+          $CLASP deploy -i "$DEPLOYMENT_ID" -d "GitHub ${GITHUB_SHA::7}"
+          echo "✅ Deployed ${GITHUB_SHA::7} to the web app"
